@@ -5,13 +5,18 @@ import { Ledger, monthLabel, shiftMonth } from '../core/ledger';
   selector: 'app-month-header',
   template: `
     <header>
-      <button type="button" aria-label="Mese precedente" (click)="move(-1)">
-        <svg viewBox="0 -960 960 960" aria-hidden="true"><path d="M560-240 320-480l240-240 56 56-184 184 184 184-56 56Z" /></svg>
-      </button>
+      <!-- In una colonna della vista "Mesi" il mese è fisso: resta solo il nome. -->
+      @if (!ledger.fixed) {
+        <button type="button" aria-label="Mese precedente" (click)="move(-1)">
+          <svg viewBox="0 -960 960 960" aria-hidden="true"><path d="M560-240 320-480l240-240 56 56-184 184 184 184-56 56Z" /></svg>
+        </button>
+      }
       <h1>{{ label() }}</h1>
-      <button type="button" aria-label="Mese successivo" (click)="move(1)">
-        <svg viewBox="0 -960 960 960" aria-hidden="true"><path d="M504-480 320-664l56-56 240 240-240 240-56-56 184-184Z" /></svg>
-      </button>
+      @if (!ledger.fixed) {
+        <button type="button" aria-label="Mese successivo" (click)="move(1)">
+          <svg viewBox="0 -960 960 960" aria-hidden="true"><path d="M504-480 320-664l56-56 240 240-240 240-56-56 184-184Z" /></svg>
+        </button>
+      }
     </header>
   `,
   styles: `
@@ -44,7 +49,7 @@ import { Ledger, monthLabel, shiftMonth } from '../core/ledger';
   `,
 })
 export class MonthHeader {
-  private readonly ledger = inject(Ledger);
+  protected readonly ledger = inject(Ledger);
   protected readonly label = computed(() => monthLabel(this.ledger.month()));
 
   protected move(delta: number): void {
@@ -56,20 +61,21 @@ export class MonthHeader {
 @Directive({
   selector: '[appSwipeMonth]',
   host: {
-    style: 'touch-action: pan-y',
+    // In una colonna fissa lo scorrimento orizzontale è della striscia dei mesi.
+    '[style.touch-action]': 'ledger.fixed ? null : "pan-y"',
     '(pointerdown)': 'start($event)',
     '(pointerup)': 'end($event)',
     '(pointercancel)': 'x0 = null',
   },
 })
 export class SwipeMonth {
-  private readonly ledger = inject(Ledger);
+  protected readonly ledger = inject(Ledger);
   protected x0: number | null = null;
   private y0 = 0;
 
   start(e: PointerEvent): void {
     // I primi 24 px a sinistra appartengono al gesto "indietro" di iOS.
-    this.x0 = e.pointerType === 'mouse' || e.clientX < 24 ? null : e.clientX;
+    this.x0 = this.ledger.fixed || e.pointerType === 'mouse' || e.clientX < 24 ? null : e.clientX;
     this.y0 = e.clientY;
   }
 

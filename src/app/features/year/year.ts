@@ -1,4 +1,4 @@
-import { Component, computed, effect, inject, signal, untracked } from '@angular/core';
+import { afterNextRender, Component, computed, effect, ElementRef, inject, Injector, input, signal, untracked, viewChild } from '@angular/core';
 import { NgTemplateOutlet } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { MatButtonModule } from '@angular/material/button';
@@ -10,10 +10,12 @@ import { onlineSignal } from '../../core/online';
 import { errorText, MonthLine, MonthOverview, supabase, Transaction } from '../../core/supabase';
 import { Sync } from '../../core/sync';
 import { QuickAddLauncher } from '../quick-add/quick-add';
+import { Month } from '../month/month';
 import { movementTitle } from '../transactions/transactions';
 import { Cell, GridRow, pivotYear } from './pivot';
 
-type Density = 'compatta' | 'dettagliata';
+type Density = 'compatta' | 'dettagliata' | 'mesi';
+const DENSITY_LABEL: Record<Density, string> = { compatta: 'Compatta', dettagliata: 'Dettagliata', mesi: 'Mesi' };
 const DENSITY_KEY = 'bilancio.densita-griglia';
 const number = new Intl.NumberFormat('it-IT', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
@@ -21,178 +23,218 @@ const number = new Intl.NumberFormat('it-IT', { minimumFractionDigits: 2, maximu
 function readDensity(): Density {
   try {
     const saved = localStorage.getItem(DENSITY_KEY);
-    if (saved === 'compatta' || saved === 'dettagliata') return saved;
+    if (saved === 'compatta' || saved === 'dettagliata' || saved === 'mesi') return saved;
   } catch {
     // storage non disponibile: vale il default
   }
   return window.innerWidth >= 1440 ? 'dettagliata' : 'compatta';
 }
 
+/** Una colonna della vista "Mesi": la pagina Mese con un Ledger tutto suo, fermo su quel mese. */
+@Component({
+  selector: 'app-month-column',
+  imports: [Month],
+  providers: [Ledger],
+  template: `
+    @if (ledger.month()) {
+      <app-month />
+    }
+  `,
+})
+export class MonthColumn {
+  readonly month = input.required<string>();
+  protected readonly ledger = inject(Ledger);
+
+  constructor() {
+    effect(() => this.ledger.month.set(this.month()));
+  }
+}
+
 /** Vista annuale a griglia, per PC e iPad. Su iPhone resta la vista mese. */
 @Component({
   selector: 'app-year',
-  imports: [FormsModule, MatButtonModule, NgTemplateOutlet],
+  imports: [FormsModule, MatButtonModule, MonthColumn, NgTemplateOutlet],
   host: { '(keydown.escape)': 'selected.set(null)' },
   template: `
     <header class="bar">
-      <button type="button" class="nav" aria-label="Anno precedente" (click)="year.set(year() - 1)">
-        <svg viewBox="0 -960 960 960" aria-hidden="true"><path d="M560-240 320-480l240-240 56 56-184 184 184 184-56 56Z" /></svg>
-      </button>
-      <h1>{{ year() }}</h1>
-      <button type="button" class="nav" aria-label="Anno successivo" (click)="year.set(year() + 1)">
-        <svg viewBox="0 -960 960 960" aria-hidden="true"><path d="M504-480 320-664l56-56 240 240-240 240-56-56 184-184Z" /></svg>
-      </button>
-      <div class="segmented" role="group" aria-label="Densità della griglia">
+      @if (monthly()) {
+        <h1>Mesi</h1>
+        <button mat-button type="button" (click)="toCurrent()">Oggi</button>
+      } @else {
+        <button type="button" class="nav" aria-label="Anno precedente" (click)="year.set(year() - 1)">
+          <svg viewBox="0 -960 960 960" aria-hidden="true"><path d="M560-240 320-480l240-240 56 56-184 184 184 184-56 56Z" /></svg>
+        </button>
+        <h1>{{ year() }}</h1>
+        <button type="button" class="nav" aria-label="Anno successivo" (click)="year.set(year() + 1)">
+          <svg viewBox="0 -960 960 960" aria-hidden="true"><path d="M504-480 320-664l56-56 240 240-240 240-56-56 184-184Z" /></svg>
+        </button>
+      }
+      <div class="segmented" role="group" aria-label="Vista">
         @for (d of densities; track d) {
           <button type="button" [class.on]="density() === d" [attr.aria-pressed]="density() === d" (click)="setDensity(d)">
-            {{ d === 'compatta' ? 'Compatta' : 'Dettagliata' }}
+            {{ densityLabel[d] }}
           </button>
         }
       </div>
     </header>
 
-    @if (loadError()) {
-      <p class="warn" role="status">{{ loadError() }}</p>
-    }
-    <p class="note">
-      Importi in euro, uscite in negativo.
-      @if (detailed()) {
-        P previsto, E effettivo, Δ differenza: + e ↑ meglio del previsto, − e ↓ peggio.
-      } @else {
-        Mesi passati: effettivo (↑ meglio, ↓ peggio del previsto); mesi futuri: previsto, in corsivo.
-      }
-      @if (detailed() && !online()) {
-        <span class="warn">Offline: la previsione si modifica solo con la connessione.</span>
-      }
-    </p>
-
-    <div class="layout" [class.with-panel]="!!selectedRow()">
-      <div class="wrap" tabindex="0" aria-label="Griglia dell'anno">
-        @if (pivot(); as p) {
-          <table [class.detailed]="detailed()">
-            <thead>
-              <tr>
-                <th scope="col" class="corner" [attr.rowspan]="detailed() ? 2 : 1">Voce</th>
-                @for (m of months(); track m; let i = $index) {
-                  <th scope="col" [attr.colspan]="detailed() ? 3 : 1" [class.cur]="m === current" [class.alt]="alt(i)">{{ short(m) }}</th>
-                }
-                <th scope="col" [attr.colspan]="detailed() ? 3 : 1">Anno</th>
-              </tr>
-              @if (detailed()) {
-                <tr class="sub">
-                  @for (m of columns; track $index; let i = $index) {
-                    <th scope="col" [class.alt]="alt(i)"><abbr title="Previsto">P</abbr></th>
-                    <th scope="col" [class.alt]="alt(i)"><abbr title="Effettivo">E</abbr></th>
-                    <th scope="col" [class.alt]="alt(i)"><abbr title="Differenza">Δ</abbr></th>
-                  }
-                </tr>
-              }
-            </thead>
-
-            @for (g of p.groups; track g.key) {
-              <tbody>
-                <tr class="group">
-                  <th scope="rowgroup">
-                    <button type="button" class="toggle" [attr.aria-expanded]="!collapsed().has(g.key)" (click)="toggle(g.key)">
-                      {{ collapsed().has(g.key) ? '▸' : '▾' }} {{ g.title }}
-                    </button>
-                  </th>
-                  <!-- Subtotali senza colori: in un secchio si sommano spese e risparmi. -->
-                  <ng-container *ngTemplateOutlet="cells; context: { $implicit: g, kind: 'balance', selectable: false }" />
-                </tr>
-                @if (!collapsed().has(g.key)) {
-                  @for (r of g.rows; track r.key) {
-                    <tr>
-                      <th scope="row">{{ r.label }}</th>
-                      <ng-container *ngTemplateOutlet="cells; context: { $implicit: r, kind: r.kind, selectable: true }" />
-                    </tr>
-                  }
-                }
-              </tbody>
+    @if (monthly()) {
+      <!-- Tutti i mesi in fila, dal mese di avvio a due anni avanti: ogni colonna si carica quando entra nello schermo. -->
+      <div #strip class="strip" tabindex="0" aria-label="Mesi in colonna">
+        @for (m of stripMonths(); track m) {
+          <section class="col" [class.cur]="m === current" [attr.aria-label]="label(m)">
+            @defer (on viewport) {
+              <app-month-column [month]="m" />
+            } @placeholder {
+              <p class="note">{{ label(m) }}</p>
             }
-            @if (p.unassigned.total.actual) {
-              <tbody>
-                <tr class="unassigned">
-                  <th scope="row">Da assegnare</th>
-                  <!-- Senza previsione: niente colori. -->
-                  <ng-container *ngTemplateOutlet="cells; context: { $implicit: p.unassigned, kind: 'balance', selectable: true }" />
-                </tr>
-              </tbody>
-            }
-            <tbody class="totals">
-              @for (t of p.totals; track t.key) {
-                <tr>
-                  <th scope="row">{{ t.label }}</th>
-                  <ng-container *ngTemplateOutlet="cells; context: { $implicit: t, kind: t.kind, selectable: false }" />
-                </tr>
-              }
-            </tbody>
-          </table>
-        } @else if (!loadError()) {
-          <p class="note">Caricamento…</p>
+          </section>
         }
       </div>
-
-      @if (selectedRow(); as s) {
-        <aside class="panel" aria-label="Dettaglio">
-          <header>
-            <h2>{{ s.row.label }} · {{ label(months()[s.month]) }}</h2>
-            <button type="button" class="nav" aria-label="Chiudi il dettaglio" (click)="selected.set(null)">×</button>
-          </header>
-          <dl>
-            <dt>Previsto</dt>
-            <dd>
-              @if (s.row.editable) {
-                <input
-                  autocomplete="off"
-                  aria-label="Previsto"
-                  [disabled]="!online()"
-                  [value]="input(s.cell, s.row.kind)"
-                  (focus)="$any($event.target).select()"
-                  (keydown.enter)="blur($event)"
-                  (change)="setForecast(s.row, s.month, $event)"
-                />
-              } @else {
-                {{ money(s.cell.forecast) }}
-              }
-            </dd>
-            <dt>Effettivo</dt>
-            <dd>{{ money(s.cell.actual) }}</dd>
-            @if (s.row.editable && s.month <= currentIndex()) {
-              <dt>Differenza</dt>
-              <dd [class]="tone(s.row.kind, s.cell)">{{ delta(s.row.kind, s.cell) }}</dd>
-            }
-          </dl>
-          @if (s.row.editable && s.cell.forecast !== null) {
-            <form class="copy" (ngSubmit)="copyLine(s.row, s.month)">
-              <label>
-                Copia questa previsione fino a
-                <select name="until" [(ngModel)]="copyUntil">
-                  <option value="">Scegli il mese</option>
-                  @for (m of after(s.month); track m) {
-                    <option [value]="m">{{ label(m) }}</option>
-                  }
-                </select>
-              </label>
-              <button mat-stroked-button type="submit" [disabled]="!copyUntil || !online()">Copia</button>
-            </form>
-          }
-          <h3>Movimenti</h3>
-          <ul>
-            @for (t of movements(); track t.id) {
-              <li>
-                <button type="button" (click)="launcher.open(t)">
-                  <span>{{ day(t.booking_date) }} · {{ title(t) }}</span>
-                  <span class="num">{{ fmt(t.amount_cents) }}</span>
-                </button>
-              </li>
-            } @empty {
-              <p class="note">Nessuno.</p>
-            }
-          </ul>
-        </aside>
+    } @else {
+      @if (loadError()) {
+        <p class="warn" role="status">{{ loadError() }}</p>
       }
-    </div>
+      <p class="note">
+        Importi in euro, uscite in negativo.
+        @if (detailed()) {
+          P previsto, E effettivo, Δ differenza: + e ↑ meglio del previsto, − e ↓ peggio.
+        } @else {
+          Mesi passati: effettivo (↑ meglio, ↓ peggio del previsto); mesi futuri: previsto, in corsivo.
+        }
+        @if (detailed() && !online()) {
+          <span class="warn">Offline: la previsione si modifica solo con la connessione.</span>
+        }
+      </p>
+
+      <div class="layout" [class.with-panel]="!!selectedRow()">
+        <div class="wrap" tabindex="0" aria-label="Griglia dell'anno">
+          @if (pivot(); as p) {
+            <table [class.detailed]="detailed()">
+              <thead>
+                <tr>
+                  <th scope="col" class="corner" [attr.rowspan]="detailed() ? 2 : 1">Voce</th>
+                  @for (m of months(); track m; let i = $index) {
+                    <th scope="col" [attr.colspan]="detailed() ? 3 : 1" [class.cur]="m === current" [class.alt]="alt(i)">{{ short(m) }}</th>
+                  }
+                  <th scope="col" [attr.colspan]="detailed() ? 3 : 1">Anno</th>
+                </tr>
+                @if (detailed()) {
+                  <tr class="sub">
+                    @for (m of columns; track $index; let i = $index) {
+                      <th scope="col" [class.alt]="alt(i)"><abbr title="Previsto">P</abbr></th>
+                      <th scope="col" [class.alt]="alt(i)"><abbr title="Effettivo">E</abbr></th>
+                      <th scope="col" [class.alt]="alt(i)"><abbr title="Differenza">Δ</abbr></th>
+                    }
+                  </tr>
+                }
+              </thead>
+
+              @for (g of p.groups; track g.key) {
+                <tbody>
+                  <tr class="group">
+                    <th scope="rowgroup">
+                      <button type="button" class="toggle" [attr.aria-expanded]="!collapsed().has(g.key)" (click)="toggle(g.key)">
+                        {{ collapsed().has(g.key) ? '▸' : '▾' }} {{ g.title }}
+                      </button>
+                    </th>
+                    <!-- Subtotali senza colori: in un secchio si sommano spese e risparmi. -->
+                    <ng-container *ngTemplateOutlet="cells; context: { $implicit: g, kind: 'balance', selectable: false }" />
+                  </tr>
+                  @if (!collapsed().has(g.key)) {
+                    @for (r of g.rows; track r.key) {
+                      <tr>
+                        <th scope="row">{{ r.label }}</th>
+                        <ng-container *ngTemplateOutlet="cells; context: { $implicit: r, kind: r.kind, selectable: true }" />
+                      </tr>
+                    }
+                  }
+                </tbody>
+              }
+              @if (p.unassigned.total.actual) {
+                <tbody>
+                  <tr class="unassigned">
+                    <th scope="row">Da assegnare</th>
+                    <!-- Senza previsione: niente colori. -->
+                    <ng-container *ngTemplateOutlet="cells; context: { $implicit: p.unassigned, kind: 'balance', selectable: true }" />
+                  </tr>
+                </tbody>
+              }
+              <tbody class="totals">
+                @for (t of p.totals; track t.key) {
+                  <tr>
+                    <th scope="row">{{ t.label }}</th>
+                    <ng-container *ngTemplateOutlet="cells; context: { $implicit: t, kind: t.kind, selectable: false }" />
+                  </tr>
+                }
+              </tbody>
+            </table>
+          } @else if (!loadError()) {
+            <p class="note">Caricamento…</p>
+          }
+        </div>
+
+        @if (selectedRow(); as s) {
+          <aside class="panel" aria-label="Dettaglio">
+            <header>
+              <h2>{{ s.row.label }} · {{ label(months()[s.month]) }}</h2>
+              <button type="button" class="nav" aria-label="Chiudi il dettaglio" (click)="selected.set(null)">×</button>
+            </header>
+            <dl>
+              <dt>Previsto</dt>
+              <dd>
+                @if (s.row.editable) {
+                  <input
+                    autocomplete="off"
+                    aria-label="Previsto"
+                    [disabled]="!online()"
+                    [value]="input(s.cell, s.row.kind)"
+                    (focus)="$any($event.target).select()"
+                    (keydown.enter)="blur($event)"
+                    (change)="setForecast(s.row, s.month, $event)"
+                  />
+                } @else {
+                  {{ money(s.cell.forecast) }}
+                }
+              </dd>
+              <dt>Effettivo</dt>
+              <dd>{{ money(s.cell.actual) }}</dd>
+              @if (s.row.editable && s.month <= currentIndex()) {
+                <dt>Differenza</dt>
+                <dd [class]="tone(s.row.kind, s.cell)">{{ delta(s.row.kind, s.cell) }}</dd>
+              }
+            </dl>
+            @if (s.row.editable && s.cell.forecast !== null) {
+              <form class="copy" (ngSubmit)="copyLine(s.row, s.month)">
+                <label>
+                  Copia questa previsione fino a
+                  <select name="until" [(ngModel)]="copyUntil">
+                    <option value="">Scegli il mese</option>
+                    @for (m of after(s.month); track m) {
+                      <option [value]="m">{{ label(m) }}</option>
+                    }
+                  </select>
+                </label>
+                <button mat-stroked-button type="submit" [disabled]="!copyUntil || !online()">Copia</button>
+              </form>
+            }
+            <h3>Movimenti</h3>
+            <ul>
+              @for (t of movements(); track t.id) {
+                <li>
+                  <button type="button" (click)="launcher.open(t)">
+                    <span>{{ day(t.booking_date) }} · {{ title(t) }}</span>
+                    <span class="num">{{ fmt(t.amount_cents) }}</span>
+                  </button>
+                </li>
+              } @empty {
+                <p class="note">Nessuno.</p>
+              }
+            </ul>
+          </aside>
+        }
+      </div>
+    }
 
     <!-- Celle di una riga: 12 mesi più l'anno. -->
     <ng-template #cells let-row let-kind="kind" let-selectable="selectable">
@@ -300,6 +342,25 @@ function readDensity(): Density {
       border-color: var(--mat-sys-primary);
       background: var(--mat-sys-primary-container);
       color: var(--mat-sys-on-primary-container);
+    }
+    /* Alta quanto lo schermo: la barra orizzontale resta in vista e ogni colonna scorre per conto suo. */
+    .strip {
+      position: relative;
+      display: flex;
+      gap: 16px;
+      height: calc(100dvh - 124px);
+      overflow-x: auto;
+    }
+    .col {
+      flex: none;
+      box-sizing: border-box;
+      width: 420px;
+      padding: 0 8px 8px;
+      border-top: 3px solid transparent;
+      overflow-y: auto;
+    }
+    .col.cur {
+      border-top-color: var(--mat-sys-primary);
     }
     .layout {
       display: grid;
@@ -550,7 +611,8 @@ export class Year {
   protected readonly online = onlineSignal();
   protected readonly fmt = formatCents;
   protected readonly label = monthLabel;
-  protected readonly densities: Density[] = ['compatta', 'dettagliata'];
+  protected readonly densities: Density[] = ['compatta', 'dettagliata', 'mesi'];
+  protected readonly densityLabel = DENSITY_LABEL;
   /** 12 mesi più la colonna dell'anno, per la seconda riga d'intestazione. */
   protected readonly columns = Array.from({ length: 13 });
   /** Febbraio, aprile, …, dicembre: le colonne velate. L'indice 12 è l'anno e resta chiaro. */
@@ -562,6 +624,21 @@ export class Year {
   protected readonly year = signal(Number(this.current.slice(0, 4)));
   protected readonly density = signal<Density>(readDensity());
   protected readonly detailed = computed(() => this.density() === 'dettagliata');
+  protected readonly monthly = computed(() => this.density() === 'mesi');
+  private readonly strip = viewChild<ElementRef<HTMLElement>>('strip');
+  private readonly injector = inject(Injector);
+  /** Primo mese della striscia: l'avvio del bilancio (prima non ci sono dati), mai dopo il mese corrente. */
+  private readonly firstMonth = computed(() => {
+    const goLive = this.ledger.settings()?.go_live_month ?? this.current;
+    return goLive < this.current ? goLive : this.current;
+  });
+  /** Dall'avvio a dicembre di due anni dopo quello corrente. */
+  protected readonly stripMonths = computed(() => {
+    const last = `${Number(this.current.slice(0, 4)) + 2}-12-01`;
+    const months: string[] = [];
+    for (let m = this.firstMonth(); m <= last; m = shiftMonth(m, 1)) months.push(m);
+    return months;
+  });
   protected readonly collapsed = signal(new Set<string>());
   protected readonly selected = signal<{ key: string; month: number } | null>(null);
   protected readonly movements = signal<Transaction[]>([]);
@@ -594,7 +671,13 @@ export class Year {
     effect(() => {
       const year = this.year();
       this.sync.synced();
-      untracked(() => void this.load(year));
+      // La griglia non serve nella vista "Mesi": si carica quando ci si torna.
+      if (!this.monthly()) untracked(() => void this.load(year));
+    });
+    // All'apertura della striscia (e quando arriva il mese di avvio) si parte dal mese corrente.
+    effect(() => {
+      this.firstMonth();
+      if (this.monthly()) afterNextRender(() => this.toCurrent(), { injector: this.injector });
     });
     // I movimenti del pannello seguono la cella scelta e i dati ricaricati.
     effect(() => {
@@ -610,6 +693,12 @@ export class Year {
     } catch {
       // la scelta vale solo per questa visita
     }
+  }
+
+  protected toCurrent(): void {
+    const strip = this.strip()?.nativeElement;
+    const col = strip?.children[this.stripMonths().indexOf(this.current)] as HTMLElement | undefined;
+    if (strip && col) strip.scrollLeft = col.offsetLeft;
   }
 
   protected toggle(key: string): void {

@@ -1028,7 +1028,7 @@ export class Month {
 
   private done(res: { error: { message: string } | null; status: number }, message: string): boolean {
     if (res.error) this.snackBar.open(`${message}: ${errorText(res)}`, 'OK');
-    void this.ledger.load();
+    void this.ledger.refresh();
     return !res.error;
   }
 }
