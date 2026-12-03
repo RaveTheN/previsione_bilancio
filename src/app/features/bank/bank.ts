@@ -56,10 +56,9 @@ const CACHE_MS = 10 * 60_000;
                 {{ date(m.value_date) }}{{ m.booking_date === m.value_date ? '' : ' · contabilizzato il ' + date(m.booking_date) }}
               </span>
               <div class="actions">
+                <button mat-stroked-button type="button" (click)="add(m)">Aggiungi</button>
                 @if (isTransfer(m)) {
                   <button mat-stroked-button type="button" (click)="launcher.openTransfer()">Trasferisci</button>
-                } @else {
-                  <button mat-stroked-button type="button" (click)="add(m)">Aggiungi</button>
                 }
               </div>
             </li>
@@ -120,6 +119,7 @@ export class Bank {
   protected readonly busy = signal(false);
   private readonly rows = signal<Transaction[] | null>(null);
   protected readonly appBalance = signal<number | null>(null);
+  private accountId: string | undefined;
 
   protected readonly result = computed(() => {
     const bank = this.bank();
@@ -146,11 +146,12 @@ export class Bank {
     return movementTitle(t, this.ledger);
   }
 
-  /** Arrotondamenti e spostamenti col Salvadanaio: nell'app sono trasferimenti, non spese. */
+  /** Arrotondamenti e spostamenti col Salvadanaio: oltre ad "Aggiungi" su una riga, si possono registrare come trasferimento. */
   protected isTransfer(m: BankRow): boolean {
     return m.kind.startsWith('TRASPASO');
   }
 
+  /** La riga la sceglie l'utente; il conto è quello confrontato con la banca, così una riga del Salvadanaio conta una volta sola. */
   protected add(m: BankRow): void {
     this.launcher.open(undefined, {
       cents: Math.abs(m.amount_cents),
@@ -158,6 +159,7 @@ export class Bank {
       bucketId: null,
       income: m.amount_cents > 0,
       date: m.value_date,
+      accountId: this.accountId,
     });
   }
 
@@ -192,6 +194,7 @@ export class Bank {
     // shortcut: un solo conto in banca; con più conti spendibili vale quello che si chiama BBVA, altrimenti il primo.
     const account = accounts.data?.find((a) => /bbva/i.test(a.name)) ?? accounts.data?.[0];
     if (!account) return;
+    this.accountId = account.id;
     // Più indietro della banca: la notifica di un pagamento può precedere di giorni la contabilizzazione.
     const since = new Date(Date.parse(bank.from) - 13 * 86400e3).toISOString().slice(0, 10);
     const [rows, overview] = await Promise.all([

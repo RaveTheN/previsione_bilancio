@@ -498,6 +498,7 @@ export class QuickAdd {
         if (this.draft.cents) this.amountText.set(centsToInput(this.draft.cents));
         this.note = this.draft.note;
         this.income.set(!!this.draft.income);
+        if (this.draft.accountId) this.accountId = this.draft.accountId;
       }
     }
     this.newLineBucket ||= this.ledger.buckets()[0]?.id ?? '';
@@ -760,6 +761,8 @@ export interface Draft {
   /** Verso e giorno già noti, es. da una notifica di accredito. */
   income?: boolean;
   date?: string;
+  /** Conto già noto, es. dalla pagina Banca. */
+  accountId?: string;
 }
 
 interface Saved {
