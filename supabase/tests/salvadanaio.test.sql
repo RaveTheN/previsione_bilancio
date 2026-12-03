@@ -2,7 +2,7 @@
 -- "Oggi" è fissato con p_today, così i test non scadono.
 begin;
 create extension if not exists pgtap with schema extensions;
-select plan(10);
+select plan(11);
 
 insert into auth.users (id, email) values ('00000000-0000-0000-0000-00000000000a', 'a@example.com');
 insert into public.accounts (id, user_id, name, role, balance_cents, balance_date) values
@@ -104,6 +104,18 @@ select is(
   (select public.month_overview('2026-12-01', '2026-11-15') -> 'reserve_forecast'),
   '58137'::jsonb,
   'mesi futuri: il Salvadanaio previsto prosegue con le righe copiate (76137 − 30000 + 10000 + 2000)'
+);
+
+-- Un arrotondamento registrato da un lato solo (da notifica, o a mano sulla riga) arriva comunque
+-- al Salvadanaio, anche a mese chiuso.
+insert into public.transactions (account_id, line_id, amount_cents, booking_date)
+select '10000000-0000-0000-0000-000000000001', b.id, -63, '2026-11-20'
+from public.budget_lines b where b.month = '2026-11-01' and b.name = 'Arrotonda acquisti';
+select is(
+  (select jsonb_build_array(o -> 'reserve_actual', n -> 'reserve_forecast')
+   from public.month_overview('2026-11-01', '2026-11-15') o, public.month_overview('2026-12-01', '2026-12-15') n),
+  '[76200, 58200]'::jsonb,
+  'movimento da un lato solo: +63 nell''effettivo di novembre e nel previsto di dicembre, a novembre chiuso'
 );
 
 select * from finish();
