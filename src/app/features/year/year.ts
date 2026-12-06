@@ -4,6 +4,7 @@ import { FormsModule } from '@angular/forms';
 import { MatButtonModule } from '@angular/material/button';
 import { MatSnackBar } from '@angular/material/snack-bar';
 import { copyForecast, inputToForecast, signedText, writeByName } from '../../core/budget';
+import { History } from '../../core/history';
 import { currentMonth, Ledger, monthLabel, shiftMonth } from '../../core/ledger';
 import { deviation, formatCents } from '../../core/money';
 import { onlineSignal } from '../../core/online';
@@ -608,6 +609,7 @@ export class Year {
   protected readonly launcher = inject(QuickAddLauncher);
   private readonly snackBar = inject(MatSnackBar);
   private readonly sync = inject(Sync);
+  private readonly history = inject(History);
   protected readonly online = onlineSignal();
   protected readonly fmt = formatCents;
   protected readonly label = monthLabel;
@@ -783,7 +785,9 @@ export class Year {
     }
     // Un'operazione scritta nel campo lascia il posto al suo risultato, anche se il previsto non cambia.
     if (amount !== null) input.value = signedText(amount, row.kind);
-    this.done(await writeByName(this.months()[month], row.label, row.bucketId, amount, row.kind === 'saving'), 'Previsione non salvata');
+    const m = this.months()[month];
+    const res = await this.history.budget(`previsione di ${row.label} (${monthLabel(m)})`, m, m, () => writeByName(m, row.label, row.bucketId, amount, row.kind === 'saving'));
+    this.done(res, 'Previsione non salvata');
   }
 
   protected async copyLine(row: GridRow, month: number): Promise<void> {
@@ -791,7 +795,10 @@ export class Year {
     if (!this.copyUntil || forecast === null) return;
     const until = this.copyUntil;
     const sortOrder = this.lineAt(row, month)?.sort_order ?? 0;
-    const res = await copyForecast(this.months()[month], until, [{ name: row.label, bucket_id: row.bucketId, forecast, sort_order: sortOrder, over_is_good: row.kind === 'saving' }]);
+    const from = this.months()[month];
+    const res = await this.history.budget(`copia di ${row.label} fino a ${monthLabel(until)}`, shiftMonth(from, 1), until, () =>
+      copyForecast(from, until, [{ name: row.label, bucket_id: row.bucketId, forecast, sort_order: sortOrder, over_is_good: row.kind === 'saving' }]),
+    );
     if (res !== 'cancelled' && this.done(res, 'Copia non riuscita')) {
       this.copyUntil = '';
       this.snackBar.open(`Previsione copiata fino a ${monthLabel(until)}`, 'OK', { duration: 4000 });

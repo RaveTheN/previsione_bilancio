@@ -8,6 +8,7 @@ import { CdkDrag, CdkDragDrop, CdkDragHandle, CdkDropList, CdkDropListGroup } fr
 import { MatSnackBar } from '@angular/material/snack-bar';
 import { currentMonth, Ledger, monthLabel, shiftMonth } from '../../core/ledger';
 import { addLine, copyForecast, deleteLine, inputToForecast, lineKind, moveLine, removeLine, repeatLine, repeatMonths, REPEATS, RESERVE_LINES, ReserveLineType, signedText, updateLine, writeByName } from '../../core/budget';
+import { History } from '../../core/history';
 import { diffTone, formatCents } from '../../core/money';
 import { onlineSignal } from '../../core/online';
 import { errorText, MonthLine, MonthOverview, supabase, Transaction } from '../../core/supabase';
@@ -763,6 +764,7 @@ export class Month {
   protected readonly sync = inject(Sync);
   protected readonly launcher = inject(QuickAddLauncher);
   private readonly snackBar = inject(MatSnackBar);
+  private readonly history = inject(History);
   protected readonly online = onlineSignal();
   protected readonly fmt = formatCents;
   protected readonly label = monthLabel;
@@ -854,7 +856,8 @@ export class Month {
     if (!to) return;
     const existing = await supabase.from('budget_lines').select('id').eq('month', to).eq('name', r.name);
     if (existing.data?.length && !confirm(`In ${monthLabel(to)} c'è già una riga ${r.name}: sostituire il suo previsto?`)) return;
-    if (this.done(await writeByName(to, r.name, r.bucket_id, r.forecast, r.over_is_good), 'Riga non copiata')) {
+    const copied = await this.history.budget(`copia di ${r.name} in ${monthLabel(to)}`, to, to, () => writeByName(to, r.name, r.bucket_id, r.forecast, r.over_is_good));
+    if (this.done(copied, 'Riga non copiata')) {
       this.detail.set(null);
       this.snackBar.open(`${r.name} copiata in ${monthLabel(to)}`, 'OK', { duration: 4000 });
     }
@@ -866,9 +869,12 @@ export class Month {
     if (!until) return;
     this.busy.set(true);
     try {
-      const res = remove
-        ? await removeLine(from, until, r.name)
-        : await copyForecast(from, until, [{ name: r.name, bucket_id: r.bucket_id, forecast: r.forecast, sort_order: r.sort_order, over_is_good: r.over_is_good }]);
+      // removeLine apre i mesi fino a quello dopo `until`: anche quello entra nella fotografia.
+      const res = await this.history.budget(`${remove ? 'rimozione' : 'copia'} di ${r.name} fino a ${monthLabel(until)}`, shiftMonth(from, 1), shiftMonth(until, 1), () =>
+        remove
+          ? removeLine(from, until, r.name)
+          : copyForecast(from, until, [{ name: r.name, bucket_id: r.bucket_id, forecast: r.forecast, sort_order: r.sort_order, over_is_good: r.over_is_good }]),
+      );
       if (res !== 'cancelled' && this.done(res, remove ? 'Riga non tolta' : 'Riga non copiata')) {
         this.detail.set(null);
         this.snackBar.open(`${r.name} ${remove ? 'tolta' : 'copiata'} fino a ${monthLabel(until)}`, 'OK', { duration: 4000 });
@@ -920,7 +926,12 @@ export class Month {
     }
     // Un'operazione scritta nel campo lascia il posto al suo risultato, anche se il previsto non cambia.
     if (amount !== null) input.value = signedText(amount, r.kind);
-    this.done(await updateLine(r.id, { amount_cents: amount ?? 0 }), 'Previsione non salvata');
+    this.done(await this.tracked(`previsione di ${r.name}`, () => updateLine(r.id, { amount_cents: amount ?? 0 })), 'Previsione non salvata');
+  }
+
+  /** Una modifica alle righe di questo mese, che entra nella cronologia di Annulla e Ripeti. */
+  private tracked<T extends { error: unknown }>(label: string, run: () => Promise<T>): Promise<T> {
+    return this.history.budget(label, this.ledger.month(), this.ledger.month(), run);
   }
 
   /** Il tipo fissa il nome e, per il prelievo, il secchio; l'arrotondamento parte dal secchio del risparmio. */
@@ -939,17 +950,18 @@ export class Month {
     }
     const order = Math.max(0, ...this.rows().map((r) => r.sort_order)) + 1;
     const overIsGood = !!bucketId && this.newOverGood;
-    // Prima i mesi futuri (vedi repeatLine); una riga doppia si scopre prima di scriverli.
-    if (this.repeat && !this.rows().some((r) => r.name.toLowerCase() === name.toLowerCase())) {
-      this.busy.set(true);
-      const repeated = await repeatLine(this.ledger.month(), this.repeat, { name, bucket_id: bucketId, forecast: amount ?? 0, sort_order: order, over_is_good: overIsGood });
-      this.busy.set(false);
-      if (repeated.error) {
-        this.snackBar.open(`Riga non aggiunta: ${errorText(repeated)}`, 'OK');
-        return;
-      }
-    }
-    const res = await addLine(this.ledger.month(), name, bucketId, amount ?? 0, order, overIsGood);
+    const month = this.ledger.month();
+    // Una riga doppia si scopre prima di scrivere i mesi futuri.
+    const step = this.rows().some((r) => r.name.toLowerCase() === name.toLowerCase()) ? 0 : this.repeat;
+    const months = step ? repeatMonths(month, step) : [];
+    this.busy.set(!!step);
+    // repeatLine apre i mesi fino a quello dopo l'ultima ripetizione: anche quelli entrano nella fotografia.
+    const res = await this.history.budget(`riga ${name}`, month, step ? shiftMonth(months[months.length - 1], 1) : month, async () => {
+      // Prima i mesi futuri (vedi repeatLine).
+      const repeated = step ? await repeatLine(month, step, { name, bucket_id: bucketId, forecast: amount ?? 0, sort_order: order, over_is_good: overIsGood }) : null;
+      return repeated?.error ? repeated : addLine(month, name, bucketId, amount ?? 0, order, overIsGood);
+    });
+    this.busy.set(false);
     if (res.error?.message.includes('budget_lines_name_uq')) {
       this.snackBar.open(`C'è già una riga ${name} in questo mese`, 'OK', { duration: 4000 });
       return;
@@ -973,13 +985,21 @@ export class Month {
       this.snackBar.open('Scrivi una percentuale tra 0 e 100', 'OK', { duration: 4000 });
       return;
     }
-    this.done(await supabase.from('buckets').update({ target_pct: value }).eq('id', g.bucketId), 'Obiettivo non salvato');
+    const [bucketId, before] = [g.bucketId, g.stat?.target_pct ?? 0];
+    const set = (pct: number) => supabase.from('buckets').update({ target_pct: pct }).eq('id', bucketId);
+    if (!this.done(await set(value), 'Obiettivo non salvato') || value === before) return;
+    const again = async (pct: number): Promise<void> => {
+      const res = await set(pct);
+      void this.ledger.refresh();
+      if (res.error) throw new Error(errorText(res));
+    };
+    this.history.push({ label: `obiettivo di ${g.title}`, undo: () => again(before), redo: () => again(value) });
   }
 
   protected async renameRow(r: Row): Promise<void> {
     const name = prompt('Nuovo nome della riga', r.name)?.trim();
     if (!name || name === r.name) return;
-    this.done(await updateLine(r.id, { name }), 'Riga non rinominata');
+    this.done(await this.tracked(`nome della riga ${r.name}`, () => updateLine(r.id, { name })), 'Riga non rinominata');
   }
 
   /** Copia le righe di questo mese nei mesi successivi: sostituisce quelle con lo stesso nome, lascia le altre. */
@@ -994,7 +1014,7 @@ export class Month {
     }
     this.busy.set(true);
     try {
-      const res = await copyForecast(from, until, lines);
+      const res = await this.history.budget(`copia della previsione fino a ${monthLabel(until)}`, shiftMonth(from, 1), until, () => copyForecast(from, until, lines));
       if (res !== 'cancelled' && this.done(res, 'Copia non riuscita')) {
         this.copyUntil = '';
         this.snackBar.open(`Previsione copiata fino a ${monthLabel(until)}`, 'OK', { duration: 4000 });
@@ -1008,7 +1028,7 @@ export class Month {
   protected async deleteRow(r: Row): Promise<void> {
     const back = r.n ? ` ${r.n === 1 ? 'Il suo movimento torna' : `I suoi ${r.n} movimenti tornano`} da assegnare.` : '';
     if (!confirm(`Eliminare la riga ${r.name} da ${monthLabel(this.ledger.month())}?${back}`)) return;
-    this.done(await deleteLine(r.id), 'Riga non eliminata');
+    this.done(await this.tracked(`eliminazione della riga ${r.name}`, () => deleteLine(r.id)), 'Riga non eliminata');
   }
 
   /** Trascinamento in un altro secchio: stessa operazione del menu. */
@@ -1020,7 +1040,7 @@ export class Month {
   /** I movimenti seguono la riga: il secchio si legge dalla riga. */
   protected async moveRow(r: Row, bucketId: string): Promise<void> {
     this.moving.set({ id: r.id, to: bucketId });
-    const res = await updateLine(r.id, { bucket_id: bucketId });
+    const res = await this.tracked(`spostamento della riga ${r.name}`, () => updateLine(r.id, { bucket_id: bucketId }));
     if (res.error) this.snackBar.open(`Riga non spostata: ${errorText(res)}`, 'OK');
     await this.ledger.load();
     this.moving.set(null);

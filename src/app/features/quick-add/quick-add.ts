@@ -3,6 +3,7 @@ import { FormsModule } from '@angular/forms';
 import { MatButtonModule } from '@angular/material/button';
 import { MAT_BOTTOM_SHEET_DATA, MatBottomSheet, MatBottomSheetRef } from '@angular/material/bottom-sheet';
 import { MatSnackBar } from '@angular/material/snack-bar';
+import { History } from '../../core/history';
 import { defaultDate, lastDay, Ledger, monthLabel, shiftMonth, todayIso } from '../../core/ledger';
 import { centsToInput, formatCents, parseAmount } from '../../core/money';
 import { onlineSignal } from '../../core/online';
@@ -737,18 +738,20 @@ export class QuickAdd {
     const propagate = !!this.tx && this.hasMerchant && !this.noMerchant() && !this.tx.line_id && !!row.line_id && !parts.length;
     const noMerchant = this.noMerchant() !== this.initialNoMerchant ? this.noMerchant() : undefined;
     const otherMonth = this.lineMonth() !== this.ledger.month() ? this.lineMonth() : undefined;
-    this.ref.dismiss({ id, undo, propagate, merchantName: merchant.pendingName, otherMonth, noMerchant });
+    const label = this.tx ? 'modifica al movimento' : 'nuovo movimento';
+    this.ref.dismiss({ id, label, undo, redo: ops, propagate, merchantName: merchant.pendingName, otherMonth, noMerchant });
   }
 
   protected remove(): void {
     if (!this.tx) return;
+    const op: PendingOp = { table: 'transactions', kind: 'delete', match: { id: this.tx.id } };
     try {
-      this.sync.add({ table: 'transactions', kind: 'delete', match: { id: this.tx.id } });
+      this.sync.add(op);
     } catch (e) {
       this.error.set('Non eliminato: ' + (e instanceof Error ? e.message : String(e)));
       return;
     }
-    this.ref.dismiss({ id: this.tx.id, undo: restoreOps(this.tx), propagate: false, merchantName: null });
+    this.ref.dismiss({ id: this.tx.id, label: 'eliminazione del movimento', undo: restoreOps(this.tx), redo: [op], propagate: false, merchantName: null });
   }
 }
 
@@ -767,7 +770,10 @@ export interface Draft {
 
 interface Saved {
   id: string;
+  /** Per la cronologia: "Annullato: …". */
+  label: string;
   undo: PendingOp[];
+  redo: PendingOp[];
   /** Dopo l'invio, assegna come questo gli altri movimenti dello stesso esercente. */
   propagate: boolean;
   /** Nome dell'esercente scritto nel movimento, se cambiato. */
@@ -801,6 +807,7 @@ export class QuickAddLauncher {
   private readonly snackBar = inject(MatSnackBar);
   private readonly sync = inject(Sync);
   private readonly ledger = inject(Ledger);
+  private readonly history = inject(History);
 
   open(tx?: Transaction, draft?: Draft, onSaved?: (id: string) => void): void {
     this.sheet
@@ -811,7 +818,7 @@ export class QuickAddLauncher {
       .afterDismissed()
       .subscribe((saved) => {
         if (!saved) return;
-        this.confirm((tx ? 'Salvato' : 'Aggiunto') + (saved.otherMonth ? ` in ${monthLabel(saved.otherMonth)}` : ''), saved.undo);
+        this.confirm((tx ? 'Salvato' : 'Aggiunto') + (saved.otherMonth ? ` in ${monthLabel(saved.otherMonth)}` : ''), saved.label, saved.undo, saved.redo);
         if (saved.propagate || saved.merchantName || saved.noMerchant !== undefined) void this.afterSave(tx, saved);
         onSaved?.(saved.id);
       });
@@ -880,28 +887,44 @@ export class QuickAddLauncher {
       this.snackBar.open('Regola dell\'esercente non salvata: ' + errorText(res), 'OK');
       return;
     }
-    const result = res.data as AssignResult | null;
+    let result = res.data as AssignResult | null;
     void this.ledger.load();
     const n = result?.rows.length ?? 0;
     if (!result || !n) return;
+    const others = `${n === 1 ? 'un altro movimento' : `altri ${n} movimenti`} di ${result.name}`;
+    const check = <T>(out: { data: T; error: { message: string } | null; status: number }): T => {
+      void this.ledger.load();
+      if (out.error) throw new Error(errorText(out));
+      return out.data;
+    };
+    // Scrivono direttamente sul server: prima deve essere arrivato il movimento da cui si parte (settled).
+    const step = this.history.push({
+      label: `assegnazione di ${others}`,
+      undo: async () => {
+        await this.history.settled();
+        check(await supabase.rpc('undo_assign_like', { p_result: result as never }));
+      },
+      redo: async () => {
+        await this.history.settled();
+        result = (check(await supabase.rpc('assign_like', { p_transaction_id: id })) as AssignResult | null) ?? result;
+      },
+    });
     this.snackBar
-      .open(`Assegnat${n === 1 ? 'o' : 'i'} anche ${n === 1 ? 'un altro movimento' : `altri ${n} movimenti`} di ${result.name}`, 'Annulla', {
-        duration: 8000,
-      })
+      .open(`Assegnat${n === 1 ? 'o' : 'i'} anche ${others}`, 'Annulla', { duration: 8000 })
       .onAction()
-      .subscribe(async () => {
-        const undo = await supabase.rpc('undo_assign_like', { p_result: result as never });
-        if (undo.error) this.snackBar.open('Annullamento non riuscito: ' + errorText(undo), 'OK');
-        void this.ledger.load();
-      });
+      .subscribe(() => void this.history.undo(step));
   }
 
   openTransfer(): void {
     this.sheet
       .open<TransferSheet, void, string>(TransferSheet)
       .afterDismissed()
-      .subscribe((group) => {
-        if (group) this.confirm('Trasferito', [{ table: 'transactions', kind: 'delete', match: { transfer_group_id: group } }]);
+      .subscribe(async (group) => {
+        if (!group) return;
+        const match = { transfer_group_id: group };
+        // Le due righe le ha scritte il server: servono per ripetere il trasferimento dopo averlo annullato.
+        const rows = await supabase.from('transactions').select('*, transaction_tags(tag_id)').match(match);
+        this.confirm('Trasferito', 'trasferimento', [{ table: 'transactions', kind: 'delete', match }], (rows.data ?? []).flatMap(restoreOps));
       });
   }
 
@@ -909,33 +932,41 @@ export class QuickAddLauncher {
   remove(t: Transaction): void {
     const group = t.transfer_group_id;
     const rows = group ? this.ledger.transactions().filter((x) => x.transfer_group_id === group) : [t];
+    const op: PendingOp = { table: 'transactions', kind: 'delete', match: group ? { transfer_group_id: group } : { id: t.id } };
     try {
-      this.sync.add({ table: 'transactions', kind: 'delete', match: group ? { transfer_group_id: group } : { id: t.id } });
+      this.sync.add(op);
     } catch (e) {
       this.snackBar.open('Non eliminato: ' + (e instanceof Error ? e.message : String(e)), 'OK');
       return;
     }
-    this.confirm('Eliminato', rows.flatMap(restoreOps));
+    this.confirm('Eliminato', group ? 'eliminazione del trasferimento' : 'eliminazione del movimento', rows.flatMap(restoreOps), [op]);
   }
 
   /** Più movimenti sulla stessa riga (es. una trasferta): è un'eccezione, non insegna regole agli esercenti. */
   assign(rows: Transaction[], lineId: string | null, lineName: string): boolean {
     const op = (t: Transaction, patch = {}): PendingOp => ({ table: 'transactions', kind: 'upsert', row: { ...editable(t), ...patch } });
+    const redo = rows.map((t) => op(t, { line_id: lineId }));
     try {
-      this.sync.add(...rows.map((t) => op(t, { line_id: lineId })));
+      this.sync.add(...redo);
     } catch (e) {
       this.snackBar.open('Non assegnati: ' + (e instanceof Error ? e.message : String(e)), 'OK');
       return false;
     }
-    this.confirm(`${rows.length === 1 ? 'Un movimento' : rows.length + ' movimenti'} → ${lineName}`, rows.map((t) => op(t)));
+    this.confirm(`${rows.length === 1 ? 'Un movimento' : rows.length + ' movimenti'} → ${lineName}`, `assegnazione a ${lineName}`, rows.map((t) => op(t)), redo);
     return true;
   }
 
-  /** "Salvato · Annulla": l'annullamento passa anch'esso dalla coda. */
-  confirm(message: string, undo: PendingOp[]): void {
+  /** "Salvato · Annulla": la modifica entra nella cronologia; annullarla e ripeterla passa anch'esso dalla coda. */
+  confirm(message: string, label: string, undo: PendingOp[], redo: PendingOp[]): void {
+    const add = (ops: PendingOp[]) => () => {
+      // Senza operazioni non c'è nulla da inviare: meglio dirlo che far finta di averlo fatto.
+      if (!ops.length) throw new Error('mancano i dati per farlo');
+      this.sync.add(...ops);
+    };
+    const step = this.history.push({ label, undo: add(undo), redo: add(redo) });
     this.snackBar
       .open(message, 'Annulla', { duration: 5000 })
       .onAction()
-      .subscribe(() => this.sync.add(...undo));
+      .subscribe(() => void this.history.undo(step));
   }
 }

@@ -1,5 +1,5 @@
-import { bucketLeft, inputToForecast, lineKind, moveLine, repeatMonths, signedText } from './budget';
-import { MonthLine } from './supabase';
+import { bucketLeft, budgetDiff, inputToForecast, lineKind, moveLine, repeatMonths, signedText, Snapshot } from './budget';
+import { BudgetLine, MonthLine } from './supabase';
 
 const line = (id: string, bucket_id: string | null, forecast: number, actual: number): MonthLine => ({
   id,
@@ -81,5 +81,34 @@ describe('repeatMonths', () => {
     expect(repeatMonths('2026-11-01', 3)).toEqual(['2027-02-01', '2027-05-01', '2027-08-01', '2027-11-01', '2028-02-01', '2028-05-01', '2028-08-01', '2028-11-01']);
     expect(repeatMonths('2026-11-01', 6)).toEqual(['2027-05-01', '2027-11-01', '2028-05-01', '2028-11-01']);
     expect(repeatMonths('2026-11-01', 12)).toEqual(['2027-11-01']);
+  });
+});
+
+describe('budgetDiff: cosa serve per tornare a una fotografia', () => {
+  const row = (id: string, amount_cents: number) => ({ id, name: id, amount_cents }) as BudgetLine;
+  const then: Snapshot = {
+    lines: [row('luce', -3000), row('barbiere', -1500), row('affitto', -70000)],
+    links: [
+      { id: 'm1', line_id: 'luce' },
+      { id: 'm2', line_id: 'affitto' },
+    ],
+  };
+  // Dopo: Luce eliminata, Barbiere cambiato, Affitto uguale, Regalo nuova.
+  const now: Snapshot = { lines: [row('barbiere', -2000), row('affitto', -70000), row('regalo', -100)], links: [{ id: 'm2', line_id: 'affitto' }] };
+
+  it('annulla: toglie la riga nuova, rimette quella eliminata con i suoi movimenti e il valore di quella cambiata', () => {
+    expect(budgetDiff(then, now)).toEqual({
+      p_delete: ['regalo'],
+      p_lines: [row('luce', -3000), row('barbiere', -1500)],
+      p_links: [{ id: 'm1', line_id: 'luce' }],
+    });
+  });
+
+  it('ripeti: è la stessa differenza al contrario', () => {
+    expect(budgetDiff(now, then)).toEqual({ p_delete: ['luce'], p_lines: [row('barbiere', -2000), row('regalo', -100)], p_links: [] });
+  });
+
+  it('due fotografie uguali non chiedono nulla', () => {
+    expect(budgetDiff(then, then)).toEqual({ p_delete: [], p_lines: [], p_links: [] });
   });
 });

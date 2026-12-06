@@ -1,6 +1,6 @@
 import { monthLabel, shiftMonth } from './ledger';
 import { centsToInput, parseExpression } from './money';
-import { MonthLine, supabase } from './supabase';
+import { BudgetLine, errorText, MonthLine, supabase } from './supabase';
 
 type Result = { error: { message: string } | null; status: number };
 
@@ -162,4 +162,40 @@ export async function copyForecast(from: string, until: string, lines: ForecastL
     lines.map((l) => ({ month, name: l.name, bucket_id: l.bucket_id, amount_cents: l.forecast, sort_order: l.sort_order, over_is_good: l.over_is_good })),
   );
   return await supabase.from('budget_lines').upsert(rows, { onConflict: 'user_id,month,name' });
+}
+
+/** Fotografia della previsione di alcuni mesi (budget_snapshot): le righe e i movimenti attaccati. */
+export interface Snapshot {
+  lines: BudgetLine[];
+  links: { id: string; line_id: string }[];
+}
+
+/**
+ * Cosa mandare a budget_restore per tornare da `now` a `then`: le righe nate dopo, quelle cambiate
+ * o sparite com'erano, e i movimenti delle righe sparite. Le altre righe non si toccano, così
+ * quello che arriva da fuori (notifiche, banca, un altro dispositivo) resta com'è.
+ */
+export function budgetDiff(then: Snapshot, now: Snapshot): { p_delete: string[]; p_lines: BudgetLine[]; p_links: Snapshot['links'] } {
+  // Il confronto come testo regge: jsonb restituisce le chiavi sempre nello stesso ordine.
+  const current = new Map(now.lines.map((l) => [l.id, JSON.stringify(l)]));
+  const kept = new Set(then.lines.map((l) => l.id));
+  const p_lines = then.lines.filter((l) => current.get(l.id) !== JSON.stringify(l));
+  const gone = new Set(p_lines.filter((l) => !current.has(l.id)).map((l) => l.id));
+  return {
+    p_delete: now.lines.filter((l) => !kept.has(l.id)).map((l) => l.id),
+    p_lines,
+    p_links: then.links.filter((k) => gone.has(k.line_id)),
+  };
+}
+
+/** Le righe dei mesi da `from` a `until` compresi. Lancia se la lettura non riesce. */
+export async function snapshotBudget(from: string, until: string): Promise<Snapshot> {
+  const res = await supabase.rpc('budget_snapshot', { p_from: from, p_until: until });
+  if (res.error) throw new Error(errorText(res));
+  return res.data as unknown as Snapshot;
+}
+
+export async function restoreBudget(diff: ReturnType<typeof budgetDiff>): Promise<void> {
+  const res = await supabase.rpc('budget_restore', diff as never);
+  if (res.error) throw new Error(errorText(res));
 }

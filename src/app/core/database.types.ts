@@ -51,6 +51,20 @@ export type Database = {
                   Relationships: [
                     
                   ]
+                },"bank_links": {
+                  Row: {
+                    "session_id": string,"updated_at": string,"user_id": string
+                  }
+                  ComputedFields: never
+                  Insert: {
+                    "session_id": string,"updated_at"?: string,"user_id"?: string
+                  }
+                  Update: {
+                    "session_id"?: string,"updated_at"?: string,"user_id"?: string
+                  }
+                  Relationships: [
+                    
+                  ]
                 },"buckets": {
                   Row: {
                     "created_at": string,"id": string,"name": string,"sort_order": number,"target_pct": number,"user_id": string
@@ -368,6 +382,14 @@ isOneToOne: false
                         Relationships: [
                     
                   ]
+                },"account_moves": {
+                  Row: {
+                    "account_id": string | null,"amount_cents": number | null,"booking_date": string | null,"month": string | null
+                  }
+                  ComputedFields: never
+                  Relationships: [
+                    
+                  ]
                 },"merchant_inbox": {
                   Row: {
                     "example": string | null,"key": string | null,"last_date": string | null,"n": number | null
@@ -406,6 +428,12 @@ isOneToOne: false
                            },
 "assign_like":
 { Args: { "p_transaction_id": string }; Returns: Json
+                           },
+"budget_restore":
+{ Args: { "p_delete": (string)[],"p_lines": Json,"p_links": Json }; Returns: undefined
+                           },
+"budget_snapshot":
+{ Args: { "p_from": string,"p_until": string }; Returns: Json
                            },
 "chart_data":
 { Args: { "p_from": string,"p_to": string,"p_today"?: string }; Returns: Json

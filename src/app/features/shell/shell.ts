@@ -1,13 +1,20 @@
-import { Component, inject } from '@angular/core';
+import { Component, computed, inject } from '@angular/core';
+import { MatBottomSheet } from '@angular/material/bottom-sheet';
 import { Router, RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
+import { History, Step } from '../../core/history';
 import { currentMonth, Ledger } from '../../core/ledger';
 import { Sync } from '../../core/sync';
 import { QuickAddLauncher } from '../quick-add/quick-add';
+
+function stepText(verb: string, steps: Step[]): string {
+  return steps.length ? `${verb}: ${steps[steps.length - 1].label}` : verb;
+}
 
 // Tab bar in basso su schermo stretto, barra laterale da 840 px in su.
 @Component({
   selector: 'app-shell',
   imports: [RouterOutlet, RouterLink, RouterLinkActive],
+  host: { '(document:keydown)': 'key($event)' },
   template: `
     <nav aria-label="Navigazione principale">
       <a routerLink="/mese" routerLinkActive="active" (click)="today('/mese')">
@@ -75,6 +82,25 @@ import { QuickAddLauncher } from '../quick-add/quick-add';
           <span class="badge" [attr.aria-label]="sync.ops().length + ' in attesa'">{{ sync.ops().length }}</span>
         }
       </a>
+      <!-- Solo quando c'è qualcosa da annullare o ripetere: su telefono è una pillola sopra la barra, su PC sta in fondo. -->
+      @if (history.past().length || history.future().length) {
+        <div class="history" role="group" aria-label="Cronologia">
+          <button type="button" [disabled]="!history.past().length" [attr.aria-label]="undoText()" [title]="undoText()" (click)="history.undo()">
+            <svg viewBox="0 -960 960 960" aria-hidden="true">
+              <path
+                d="M280-200v-80h284q63 0 109.500-40T720-420q0-60-46.500-100T564-560H312l104 104-56 56-200-200 200-200 56 56-104 104h252q97 0 166.500 63T800-420q0 94-69.500 157T564-200H280Z"
+              />
+            </svg>
+          </button>
+          <button type="button" [disabled]="!history.future().length" [attr.aria-label]="redoText()" [title]="redoText()" (click)="history.redo()">
+            <svg viewBox="0 -960 960 960" aria-hidden="true">
+              <path
+                d="M396-200q-97 0-166.500-63T160-420q0-94 69.500-157T396-640h252L544-744l56-56 200 200-200 200-56-56 104-104H396q-63 0-109.500 40T240-420q0 60 46.500 100T396-280h284v80H396Z"
+              />
+            </svg>
+          </button>
+        </div>
+      }
     </nav>
     <main>
       @if (sync.error()) {
@@ -173,6 +199,31 @@ import { QuickAddLauncher } from '../quick-add/quick-add';
       color: var(--mat-sys-on-error);
       font: var(--mat-sys-label-small);
     }
+    /* Fissa come la barra, quindi fuori dalla sua griglia: non le toglie una colonna. */
+    .history {
+      position: fixed;
+      right: 12px;
+      bottom: calc(68px + env(safe-area-inset-bottom));
+      display: flex;
+      border-radius: 22px;
+      background: var(--mat-sys-surface-container-high);
+      box-shadow: var(--mat-sys-level2);
+    }
+    .history button {
+      width: 44px;
+      min-height: 44px;
+      padding: 0;
+      align-content: center;
+      color: var(--mat-sys-on-surface);
+    }
+    .history button:disabled {
+      opacity: 0.38;
+      cursor: default;
+    }
+    /* Con la pillola l'ultima riga della pagina deve poter salire sopra di lei. */
+    nav:has(.history) + main {
+      padding-bottom: calc(140px + env(safe-area-inset-bottom));
+    }
     .banner {
       display: block;
       padding: 12px;
@@ -196,8 +247,16 @@ import { QuickAddLauncher } from '../quick-add/quick-add';
         grid-template-columns: auto 1fr;
         grid-template-rows: none;
       }
-      main {
+      main,
+      nav:has(.history) + main {
         padding-bottom: 24px;
+      }
+      .history {
+        position: static;
+        flex-direction: column;
+        margin-top: auto;
+        background: none;
+        box-shadow: none;
       }
       nav {
         order: 0;
@@ -223,7 +282,24 @@ export class Shell {
   protected readonly quickAdd = inject(QuickAddLauncher);
   protected readonly sync = inject(Sync);
   protected readonly ledger = inject(Ledger);
+  protected readonly history = inject(History);
   private readonly router = inject(Router);
+  private readonly sheet = inject(MatBottomSheet);
+
+  /** Il tasto dice cosa annulla o ripete: "Annulla: previsione di Affitto". */
+  protected readonly undoText = computed(() => stepText('Annulla', this.history.past()));
+  protected readonly redoText = computed(() => stepText('Ripeti', this.history.future()));
+
+  /** Ctrl+Z annulla, Ctrl+Y o Ctrl+Maiusc+Z ripete (su Mac con ⌘). */
+  protected key(e: KeyboardEvent): void {
+    const key = e.key.toLowerCase();
+    // AltGr vale Ctrl+Alt: non è una scorciatoia.
+    if (!(e.ctrlKey || e.metaKey) || e.altKey || (key !== 'z' && key !== 'y')) return;
+    // Dentro un campo resta l'annulla del browser, quello della digitazione; con un foglio aperto non si tocca ciò che c'è sotto.
+    if ((e.target as Element).closest?.('input, textarea, select, [contenteditable]') || this.sheet._openedBottomSheetRef) return;
+    e.preventDefault();
+    void (key === 'z' && !e.shiftKey ? this.history.undo() : this.history.redo());
+  }
 
   /** Toccare l'icona della sezione in cui sei già riporta al mese in corso; da un'altra sezione il mese resta quello lasciato. */
   protected today(path: string): void {
