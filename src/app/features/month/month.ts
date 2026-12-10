@@ -11,6 +11,7 @@ import { addLine, copyForecast, deleteLine, inputToForecast, lineKind, moveLine,
 import { History } from '../../core/history';
 import { diffTone, formatCents } from '../../core/money';
 import { onlineSignal } from '../../core/online';
+import { balancesHidden, toggleBalancesHidden } from '../../core/privacy';
 import { errorText, MonthLine, MonthOverview, supabase, Transaction } from '../../core/supabase';
 import { Sync } from '../../core/sync';
 import { MonthHeader, SwipeMonth } from '../../shared/month-header';
@@ -61,7 +62,17 @@ const percent = new Intl.NumberFormat('it-IT', { style: 'percent', maximumFracti
         <table>
           <thead>
             <tr>
-              <td></td>
+              <td class="eye">
+                <button type="button" [attr.aria-label]="hidden() ? 'Mostra i saldi' : 'Nascondi i saldi'" [attr.aria-pressed]="hidden()" (click)="toggleHidden()">
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z" />
+                    <circle cx="12" cy="12" r="3" />
+                    @if (hidden()) {
+                      <path d="M4 4l16 16" />
+                    }
+                  </svg>
+                </button>
+              </td>
               <th scope="col">Previsto</th>
               @if (!future()) {
                 <th scope="col">Effettivo</th>
@@ -102,9 +113,9 @@ const percent = new Intl.NumberFormat('it-IT', { style: 'percent', maximumFracti
           <tfoot>
             <tr>
               <th scope="row">Disponibile a fine mese</th>
-              <td>{{ fmtN(o.end_forecast) }}</td>
+              <td>{{ secret(o.end_forecast) }}</td>
               @if (!future()) {
-                <td>{{ fmtN(o.end_actual) }}</td>
+                <td>{{ secret(o.end_actual) }}</td>
               }
             </tr>
           </tfoot>
@@ -121,8 +132,8 @@ const percent = new Intl.NumberFormat('it-IT', { style: 'percent', maximumFracti
       @if (o.reserve_actual !== null) {
         <section class="card reserve" aria-label="Salvadanaio">
           <span class="label">{{ future() ? 'Salvadanaio previsto a fine mese' : 'Saldo del Salvadanaio' }}</span>
-          <strong>{{ fmtN(o.reserve_forecast) }}</strong>
-          <span class="label">Totale con il disponibile: {{ fmtN(total()) }}</span>
+          <strong>{{ secret(o.reserve_forecast) }}</strong>
+          <span class="label">Totale con il disponibile: {{ secret(total()) }}</span>
         </section>
       }
 
@@ -444,6 +455,31 @@ const percent = new Intl.NumberFormat('it-IT', { style: 'percent', maximumFracti
       padding-top: 8px;
       border-top: 1px solid var(--mat-sys-outline-variant);
       font: var(--mat-sys-title-small);
+    }
+    td.eye {
+      text-align: left;
+    }
+    .eye button {
+      display: grid;
+      place-items: center;
+      width: 32px;
+      height: 32px;
+      margin: -4px 0 -4px -6px;
+      padding: 0;
+      border: 0;
+      border-radius: 50%;
+      background: none;
+      color: var(--mat-sys-on-surface-variant);
+      cursor: pointer;
+    }
+    .eye svg {
+      width: 20px;
+      height: 20px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 2;
+      stroke-linecap: round;
+      stroke-linejoin: round;
     }
     .reserve strong {
       font: var(--mat-sys-title-medium);
@@ -767,6 +803,8 @@ export class Month {
   private readonly history = inject(History);
   protected readonly online = onlineSignal();
   protected readonly fmt = formatCents;
+  protected readonly hidden = balancesHidden;
+  protected readonly toggleHidden = toggleBalancesHidden;
   protected readonly label = monthLabel;
 
   protected readonly ov = this.ledger.overview;
@@ -893,6 +931,11 @@ export class Month {
     this.newBucket = g.bucketId ?? 'entrate';
     // Il modulo compare al prossimo giro: allora il cursore va sul nome.
     setTimeout(() => this.host.nativeElement.querySelector<HTMLInputElement>('tr.detail input[name=name]')?.focus());
+  }
+
+  /** Come fmtN, ma coperto quando i saldi sono oscurati. */
+  protected secret(cents: number | null | undefined): string {
+    return this.hidden() ? '••••' : this.fmtN(cents);
   }
 
   protected fmtN(cents: number | null | undefined): string {
